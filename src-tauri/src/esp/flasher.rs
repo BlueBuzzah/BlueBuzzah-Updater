@@ -5,7 +5,7 @@
 //! Writes the prebuilt v3 image parts at their manifest-specified offsets as raw bytes —
 //! it does not patch flash mode/frequency/size headers baked into the images.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use espflash::connection::{Connection, ResetAfterOperation, ResetBeforeOperation};
 use espflash::flasher::Flasher;
@@ -81,10 +81,25 @@ pub fn flash_v3<F: Fn(DfuStage), C: Fn() -> bool>(
     on_progress(DfuStage::ReadingPackage);
     let package = read_v3_zip(zip_path)?;
 
-    let device = find_supported_devices()
-        .into_iter()
-        .find(|d| d.port == port_name)
-        .ok_or_else(|| format!("Device not found on port {}", port_name))?;
+    let log_retry = |e: &str| {
+        on_progress(DfuStage::Log {
+            message: format!("{}; trying again", e),
+        })
+    };
+    let fail_connect = |e: String| {
+        if is_cancelled() {
+            on_progress(DfuStage::Cancelled);
+        }
+        e
+    };
+
+    let device = retry_until(CONNECT_RETRY_WINDOW, &is_cancelled, log_retry, || {
+        find_supported_devices()
+            .into_iter()
+            .find(|d| d.port == port_name)
+            .ok_or_else(|| format!("Device not found on port {}", port_name))
+    })
+    .map_err(fail_connect)?;
 
     if device.board != "esp32s3" {
         return Err(format!(
@@ -116,12 +131,14 @@ pub fn flash_v3<F: Fn(DfuStage), C: Fn() -> bool>(
     });
 
     on_progress(DfuStage::Connecting);
-    let connection = open_connection(port_name)?;
-
     // use_stub=true (faster transfer), verify=false (images are pre-validated via
     // SHA256 in read_v3_zip), skip=false (always write — offsets are absolute).
-    let mut flasher = Flasher::connect(connection, true, false, false, Some(Chip::Esp32s3), None)
-        .map_err(|e| format!("Failed to connect to ESP32-S3 bootloader: {}", e))?;
+    let mut flasher = retry_until(CONNECT_RETRY_WINDOW, &is_cancelled, log_retry, || {
+        let connection = open_connection(port_name)?;
+        Flasher::connect(connection, true, false, false, Some(Chip::Esp32s3), None)
+            .map_err(|e| format!("Failed to connect to ESP32-S3 bootloader: {}", e))
+    })
+    .map_err(fail_connect)?;
 
     on_progress(DfuStage::Starting);
 
@@ -244,6 +261,45 @@ pub fn flash_v3<F: Fn(DfuStage), C: Fn() -> bool>(
     finish_after_write(post_write, &on_progress).map_err(|_| "Cancelled".to_string())
 }
 
+/// How long `flash_v3` keeps trying to find, open and connect to the device.
+///
+/// A board with empty flash restarts in its ROM every few seconds, and its USB
+/// port goes away and comes back each time, so one attempt often lands in the
+/// gap. Nothing has been written yet, so trying again is safe.
+const CONNECT_RETRY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Pause between attempts: short next to the restart period, so they don't
+/// keep landing in the same part of it.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+/// Run `attempt` until it succeeds, `window` has passed or the run is stopped.
+/// An error that will be retried goes to `on_retry` unless it repeats the one
+/// before it; the last one is returned.
+fn retry_until<T>(
+    window: Duration,
+    is_cancelled: &dyn Fn() -> bool,
+    on_retry: impl Fn(&str),
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let start = Instant::now();
+    let mut last_reported = String::new();
+    loop {
+        if is_cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(e) if start.elapsed() >= window => return Err(e),
+            Err(e) if e != last_reported => {
+                on_retry(&e);
+                last_reported = e;
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(CONNECT_RETRY_DELAY);
+    }
+}
+
 /// Open a serial connection to an ESP32-S3 device ready for `Flasher::connect`.
 ///
 /// `ResetAfterOperation::NoReset` keeps the device in the bootloader after each
@@ -317,6 +373,50 @@ mod tests {
             .collect();
 
         assert_eq!(sent_values, vec![0, 40, 40, 40, 100, 100]);
+    }
+
+    #[test]
+    fn retry_until_succeeds_after_failed_attempts() {
+        let mut calls = 0;
+        let retried = std::cell::Cell::new(0);
+        let result = retry_until(
+            Duration::from_secs(5),
+            &|| false,
+            |_| retried.set(retried.get() + 1),
+            || {
+                calls += 1;
+                if calls < 4 {
+                    // The second and third fail alike and are reported once.
+                    Err(format!("busy {}", calls.min(2)))
+                } else {
+                    Ok(calls)
+                }
+            },
+        );
+        assert_eq!(result, Ok(4));
+        assert_eq!(retried.get(), 2);
+    }
+
+    #[test]
+    fn retry_until_returns_last_error_when_window_ends() {
+        let result: Result<(), String> = retry_until(
+            Duration::ZERO,
+            &|| false,
+            |_| {},
+            || Err("busy".to_string()),
+        );
+        assert_eq!(result, Err("busy".to_string()));
+    }
+
+    #[test]
+    fn retry_until_stops_when_cancelled() {
+        let result: Result<(), String> = retry_until(
+            Duration::from_secs(5),
+            &|| true,
+            |_| {},
+            || panic!("no attempt once stopped"),
+        );
+        assert_eq!(result, Err("Cancelled".to_string()));
     }
 
     #[test]
