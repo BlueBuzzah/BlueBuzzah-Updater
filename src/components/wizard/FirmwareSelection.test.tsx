@@ -143,6 +143,17 @@ describe('FirmwareSelection', () => {
     expect(await screen.findByRole('button', { name: 'Change Version' })).toBeInTheDocument();
   });
 
+  it('says the list may be out of date and Try Again asks GitHub', async () => {
+    vi.mocked(firmwareService.fetchReleases).mockResolvedValue([stable]);
+    firmwareService.listMayBeOutdated = true;
+    render(<Harness />);
+    expect(await screen.findByText(/this list may be out of date/)).toBeInTheDocument();
+    firmwareService.listMayBeOutdated = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+    await waitFor(() => expect(firmwareService.fetchReleases).toHaveBeenLastCalledWith(true));
+    await waitFor(() => expect(screen.queryByText(/this list may be out of date/)).toBeNull());
+  });
+
   it('returns focus to Change Version when the dialog closes', async () => {
     vi.mocked(firmwareService.fetchReleases).mockResolvedValue([stable, older]);
     render(<Harness />);

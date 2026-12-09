@@ -25,7 +25,7 @@ export function getAssetForBoard(
 }
 
 export interface IFirmwareRepository {
-  fetchReleases(): Promise<FirmwareRelease[]>;
+  fetchReleases(force?: boolean): Promise<FirmwareRelease[]>;
   downloadFirmware(release: FirmwareRelease, board?: BoardType): Promise<FirmwareBundle>;
   getCachedFirmware(version: string, board: BoardType): Promise<string | null>;
   getCacheIndex(): Promise<FirmwareCacheIndex>;
@@ -35,48 +35,94 @@ export interface IFirmwareRepository {
   verifyAndCleanCache(): Promise<string[]>;
 }
 
+const SAVED_LIST_KEY = 'bluebuzzah-firmware-releases';
+const SAVED_LIST_FRESH_MS = 10 * 60_000;
+
 export class FirmwareService implements IFirmwareRepository {
   private readonly GITHUB_API_URL =
     'https://api.github.com/repos/BlueBuzzah/BlueBuzzah-Firmware/releases';
 
-  async fetchReleases(): Promise<FirmwareRelease[]> {
+  /** True when the last list came from an earlier check because GitHub couldn't be reached. */
+  listMayBeOutdated = false;
+
+  private readSavedList(): { savedAt: number; releases: GitHubRelease[] } | null {
+    try {
+      return JSON.parse(localStorage.getItem(SAVED_LIST_KEY) ?? 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  private async requestReleases(): Promise<GitHubRelease[]> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+
+    let response: Response;
+    try {
+      response = await fetch(this.GITHUB_API_URL, { signal: controller.signal });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new Error('Request timed out while fetching firmware releases. Check your internet connection and try again.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (response.status === 403 || response.status === 429) {
+      const resetHeader = response.headers.get('X-RateLimit-Reset');
+      if (resetHeader) {
+        const resetTime = new Date(parseInt(resetHeader, 10) * 1000);
+        const waitMinutes = Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 60_000));
+        throw new Error(`GitHub API rate limit exceeded. Try again in ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'}.`);
+      }
+      throw new Error('GitHub API rate limit exceeded. Try again later.');
+    }
+
+    if (!response.ok) {
+      throw new Error(`GitHub API error: ${response.statusText}`);
+    }
+
+    return response.json();
+  }
+
+  /**
+   * GitHub allows 60 unauthenticated requests an hour per IP address, so the
+   * last good list is saved and reused while fresh, and shown again when
+   * GitHub can't be reached. `force` skips the fresh copy (Try Again).
+   */
+  async fetchReleases(force = false): Promise<FirmwareRelease[]> {
     try {
       // Verify and clean stale cache entries before loading
       await this.verifyAndCleanCache();
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15_000);
+      this.listMayBeOutdated = false;
+      const saved = this.readSavedList();
+      let releases: GitHubRelease[] = saved?.releases ?? [];
+      let fetchError: unknown = null;
 
-      let response: Response;
-      try {
-        response = await fetch(this.GITHUB_API_URL, { signal: controller.signal });
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
-          throw new Error('Request timed out while fetching firmware releases. Check your internet connection and try again.');
+      if (force || !saved || Date.now() - saved.savedAt > SAVED_LIST_FRESH_MS) {
+        try {
+          releases = await this.requestReleases();
+          try {
+            localStorage.setItem(SAVED_LIST_KEY, JSON.stringify({ savedAt: Date.now(), releases }));
+          } catch {
+            // Storage blocked or full: the next visit asks GitHub again.
+          }
+        } catch (error) {
+          console.error('Failed to fetch releases:', error);
+          fetchError = error;
+          this.listMayBeOutdated = true;
         }
-        throw error;
-      } finally {
-        clearTimeout(timeoutId);
       }
-
-      if (response.status === 403 || response.status === 429) {
-        const resetHeader = response.headers.get('X-RateLimit-Reset');
-        if (resetHeader) {
-          const resetTime = new Date(parseInt(resetHeader, 10) * 1000);
-          const waitMinutes = Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 60_000));
-          throw new Error(`GitHub API rate limit exceeded. Try again in ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'}.`);
-        }
-        throw new Error('GitHub API rate limit exceeded. Try again later.');
-      }
-
-      if (!response.ok) {
-        throw new Error(`GitHub API error: ${response.statusText}`);
-      }
-
-      const releases: GitHubRelease[] = await response.json();
 
       // Get cache index to mark cached releases
       const cacheIndex = await this.getCacheIndex();
+
+      // Nothing saved and nothing downloaded: there is no list to show.
+      if (fetchError && !saved && Object.keys(cacheIndex).length === 0) {
+        throw fetchError;
+      }
 
       // Group cached entries by version (a version may have multiple cached boards)
       const cacheByVersion = new Map<string, CachedFirmwareMetadata[]>();

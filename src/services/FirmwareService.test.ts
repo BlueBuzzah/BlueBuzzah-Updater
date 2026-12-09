@@ -80,6 +80,17 @@ describe('FirmwareService', () => {
   });
 
   describe('fetchReleases', () => {
+    // Node's own localStorage global hides jsdom's and is unusable without a file.
+    beforeEach(() => {
+      const items = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => items.get(k) ?? null,
+        setItem: (k: string, v: string) => void items.set(k, v),
+      });
+      // An empty cache index unless a test queues its own.
+      vi.mocked(invoke).mockResolvedValue({});
+    });
+
     it('returns parsed releases from GitHub API', async () => {
       const mockGitHubReleases = [
         createMockGitHubRelease({ name: '1.0.0', tag_name: 'v1.0.0' }),
@@ -235,6 +246,66 @@ describe('FirmwareService', () => {
         'Failed to fetch releases:',
         expect.any(Error)
       );
+    });
+
+    describe('saved release list', () => {
+      const ok = (releases: unknown[]) =>
+        ({ ok: true, json: () => Promise.resolve(releases) }) as Response;
+      const rateLimited = { ok: false, status: 403, statusText: 'Forbidden', headers: new Headers() } as Response;
+      const list = [createMockGitHubRelease({ name: '1.0.0', tag_name: 'v1.0.0' })];
+
+      beforeEach(() => {
+        vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'get_cache_index' ? {} : []));
+      });
+
+      it('reuses the saved list without asking GitHub again', async () => {
+        vi.mocked(global.fetch).mockResolvedValueOnce(ok(list));
+
+        await service.fetchReleases();
+        const releases = await service.fetchReleases();
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        expect(releases.map((r) => r.version)).toEqual(['1.0.0']);
+        expect(service.listMayBeOutdated).toBe(false);
+      });
+
+      it('asks GitHub again when forced, or once the saved list is old', async () => {
+        vi.mocked(global.fetch).mockResolvedValue(ok(list));
+
+        await service.fetchReleases();
+        await service.fetchReleases(true);
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+
+        const now = Date.now();
+        vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
+        await service.fetchReleases();
+        expect(global.fetch).toHaveBeenCalledTimes(3);
+        vi.mocked(Date.now).mockRestore();
+      });
+
+      it('falls back to the saved list when GitHub refuses', async () => {
+        vi.mocked(global.fetch).mockResolvedValueOnce(ok(list)).mockResolvedValueOnce(rateLimited);
+
+        await service.fetchReleases();
+        const releases = await service.fetchReleases(true);
+
+        expect(releases.map((r) => r.version)).toEqual(['1.0.0']);
+        expect(service.listMayBeOutdated).toBe(true);
+      });
+
+      it('shows downloaded firmware when GitHub refuses and nothing is saved', async () => {
+        vi.mocked(global.fetch).mockResolvedValueOnce(rateLimited);
+        vi.mocked(invoke).mockImplementation(async (cmd) =>
+          cmd === 'get_cache_index'
+            ? { '0.9.0::nrf52': createMockCachedMetadata({ version: '0.9.0', board: 'nrf52' }) }
+            : []
+        );
+
+        const releases = await service.fetchReleases();
+
+        expect(releases.map((r) => r.version)).toEqual(['0.9.0']);
+        expect(service.listMayBeOutdated).toBe(true);
+      });
     });
 
     it('handles fetch timeout via AbortController', async () => {

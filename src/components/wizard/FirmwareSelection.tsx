@@ -28,17 +28,20 @@ export function FirmwareSelection({ value, onChange, board }: FirmwareSelectionP
   const [releases, setReleases] = useState<FirmwareRelease[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [outdated, setOutdated] = useState(false);
   const [showExperimental, setShowExperimental] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [notesFor, setNotesFor] = useState<string | null>(null);
   const [toDelete, setToDelete] = useState<FirmwareRelease | null>(null);
   const [deleteStatus, setDeleteStatus] = useState('');
 
-  const load = useCallback(async () => {
+  // `force` asks GitHub even when a recent list is saved (Try Again).
+  const load = useCallback(async (force = false) => {
     setLoading(true);
     setLoadError(null);
     try {
-      setReleases(await firmwareService.fetchReleases());
+      setReleases(await firmwareService.fetchReleases(force));
+      setOutdated(Boolean(firmwareService.listMayBeOutdated));
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -100,7 +103,7 @@ export function FirmwareSelection({ value, onChange, board }: FirmwareSelectionP
           <p className="body">We couldn't reach the firmware list on GitHub. Check your internet connection, then select Try Again.</p>
           {loadError && <p className="code-s rounded-xs bg-surface-sunken p-2">{loadError}</p>}
           <div>
-            <Button variant="secondary" onClick={load}>Try Again</Button>
+            <Button variant="secondary" onClick={() => load(true)}>Try Again</Button>
           </div>
         </div>
       </Card>
@@ -125,6 +128,12 @@ export function FirmwareSelection({ value, onChange, board }: FirmwareSelectionP
               </DialogPrimitive.Trigger>
             </div>
           )
+        )}
+        {!loading && outdated && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-target-gap" role="status">
+            <p className="body-s text-ink-muted">We couldn't check GitHub for new versions, so this list may be out of date.</p>
+            <Button variant="quiet" onClick={() => load(true)}>Try Again</Button>
+          </div>
         )}
 
         <DialogPrimitive.Portal>
