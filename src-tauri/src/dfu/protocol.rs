@@ -21,7 +21,7 @@ use super::config::{
     FRAMES_PER_FLASH_PAGE, MAX_CONFIG_RETRIES, MAX_PACKET_RETRIES, PROFILE_CONFIG_TIMEOUT_MS,
     PROFILE_GENTLE_COMMAND, PROFILE_HYBRID_COMMAND, PROFILE_NOISY_COMMAND, PROFILE_REGULAR_COMMAND,
     RETRY_BASE_DELAY_MS, ROLE_CONFIG_DEADLINE_MS, ROLE_CONFIG_TIMEOUT_MS, ROLE_PRIMARY_COMMAND,
-    ROLE_SECONDARY_COMMAND, SERIAL_READY_TIMEOUT_MS,
+    ROLE_SECONDARY_COMMAND, SERIAL_READY_TIMEOUT_MS, SILENT_PORT_PROBE_MS,
 };
 use super::device::{
     find_nrf52_devices, get_device_by_port, snapshot_ports, wait_for_application_by_serial,
@@ -646,10 +646,17 @@ const DEVICE_NOT_BACK_WARNING: &str =
 const ROLE_SET_DEVICE_NOT_FOUND_WARNING: &str =
     "The role is set, but the device wasn't found after it restarted. Unplug it and plug it back in.";
 
+/// Role-step failure reason for a device that sent nothing at all. Worded so
+/// `DfuError::is_retriable` doesn't retry it: another attempt reads the same
+/// silence.
+const SILENT_DEVICE_REASON: &str = "the device sent nothing after it restarted";
+
 /// End an update whose firmware write succeeded. Only a stop fails it: any
 /// other error after the write becomes a warning, and the update completes.
 /// The role step only fails with `RoleConfigFailed`; any other error is the
-/// reboot wait, so the device didn't come back.
+/// reboot wait, so the device didn't come back. A device that went silent
+/// gets the same warning: setting the role again won't help until it is
+/// plugged in again.
 pub(crate) fn finish_after_write<F: Fn(DfuStage)>(
     post_write: DfuResult<()>,
     on_progress: &F,
@@ -665,7 +672,9 @@ pub(crate) fn finish_after_write<F: Fn(DfuStage)>(
                 message: format!("After the firmware write: {}", e),
             });
             let warning = match e {
-                DfuError::RoleConfigFailed { .. } => ROLE_NOT_SET_WARNING,
+                DfuError::RoleConfigFailed { ref reason } if reason != SILENT_DEVICE_REASON => {
+                    ROLE_NOT_SET_WARNING
+                }
                 _ => DEVICE_NOT_BACK_WARNING,
             };
             on_progress(DfuStage::Warning {
@@ -1058,6 +1067,14 @@ fn send_role_and_await_ack<T: DfuTransport, L: Fn(&str), W: Fn(&str), C: Fn() ->
     for w in &drain.warnings {
         warn(w);
     }
+    if drain.silent {
+        log("Nothing received from the device, checking that it answers");
+        if !device_answers(transport, is_cancelled, SILENT_PORT_PROBE_MS)? {
+            return Err(DfuError::RoleConfigFailed {
+                reason: SILENT_DEVICE_REASON.to_string(),
+            });
+        }
+    }
     let mut warnings = drain.warnings;
 
     let before = warnings.len();
@@ -1197,10 +1214,35 @@ fn extend_unique(warnings: &mut Vec<String>, more: Vec<String>) {
     }
 }
 
+/// Send `GET_ROLE` once and report whether anything at all comes back within
+/// `timeout_ms`.
+fn device_answers<T: DfuTransport, C: Fn() -> bool>(
+    transport: &mut T,
+    is_cancelled: &C,
+    timeout_ms: u64,
+) -> DfuResult<bool> {
+    transport.write(b"GET_ROLE\n")?;
+    transport.flush()?;
+    let timeout = Duration::from_millis(timeout_ms);
+    let start = Instant::now();
+    let mut buffer = [0u8; 256];
+    while start.elapsed() < timeout {
+        if is_cancelled() {
+            return Err(DfuError::Cancelled);
+        }
+        if transport.read(&mut buffer, 100)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How a boot drain ended, and the hardware-fault lines it saw.
 #[derive(Debug)]
 struct BootDrain {
     found_ready: bool,
+    /// Not one byte arrived.
+    silent: bool,
     warnings: Vec<String>,
     /// The unterminated line after `[READY]`, for the next reader to finish.
     tail: String,
@@ -1249,6 +1291,7 @@ fn drain_boot_output_with<T: DfuTransport, C: Fn() -> bool>(
     let drain_timeout = Duration::from_millis(max_ms);
     let drain_start = Instant::now();
     let mut last_data_time = Instant::now();
+    let mut silent = true;
     let mut accumulated = String::new();
     let mut lines = BootLines::default();
 
@@ -1259,6 +1302,7 @@ fn drain_boot_output_with<T: DfuTransport, C: Fn() -> bool>(
         let bytes_read = transport.read(&mut buffer, 200)?;
         if bytes_read > 0 {
             last_data_time = Instant::now();
+            silent = false;
 
             // Lossy, so one bad byte can't discard the chunk holding the marker
             let chunk = String::from_utf8_lossy(&buffer[..bytes_read]);
@@ -1270,6 +1314,7 @@ fn drain_boot_output_with<T: DfuTransport, C: Fn() -> bool>(
                 let (warnings, tail) = lines.split_tail();
                 return Ok(BootDrain {
                     found_ready: true,
+                    silent: false,
                     warnings,
                     tail,
                 });
@@ -1291,6 +1336,7 @@ fn drain_boot_output_with<T: DfuTransport, C: Fn() -> bool>(
 
     Ok(BootDrain {
         found_ready: false,
+        silent,
         warnings: lines.finish(),
         tail: String::new(),
     })
@@ -2878,6 +2924,41 @@ mod tests {
             ["log", "warning", "complete"]
         );
         assert_eq!(warning_messages(&stages.borrow()), [DEVICE_NOT_BACK_WARNING]);
+    }
+
+    /// A device that went silent needs plugging in again, so it gets that
+    /// warning, and the role step isn't tried again.
+    #[test]
+    fn silent_device_after_write_warns_to_plug_in_again_without_retry() {
+        let silent = DfuError::RoleConfigFailed {
+            reason: SILENT_DEVICE_REASON.into(),
+        };
+        assert!(!silent.is_retriable());
+        let stages = std::cell::RefCell::new(Vec::new());
+        let result = finish_after_write(Err(silent), &|s| stages.borrow_mut().push(s));
+        assert!(result.is_ok());
+        assert_eq!(warning_messages(&stages.borrow()), [DEVICE_NOT_BACK_WARNING]);
+    }
+
+    #[test]
+    fn boot_drain_reports_a_port_that_sent_nothing() {
+        let mut quiet = TimedTransport::new(vec![]);
+        let drain = drain_boot_output_with(&mut quiet, &|| false, 250, 10_000).unwrap();
+        assert!(drain.silent && !drain.found_ready);
+
+        let mut talking = TimedTransport::new(vec![(0, b"[BOOT] v3\n")]);
+        let drain = drain_boot_output_with(&mut talking, &|| false, 250, 10_000).unwrap();
+        assert!(!drain.silent);
+    }
+
+    #[test]
+    fn device_answers_tells_a_reply_from_silence() {
+        let mut quiet = ScriptedTransport::new(vec![]);
+        assert!(!device_answers(&mut quiet, &|| false, 200).unwrap());
+        assert_eq!(quiet.written(), ["GET_ROLE\n"]);
+
+        let mut alive = ScriptedTransport::new(vec!["[CONFIG] Current role: PRIMARY\n"]);
+        assert!(device_answers(&mut alive, &|| false, 200).unwrap());
     }
 
     fn nrf_device(port: &str, pid: u16, serial: Option<&str>, in_bootloader: bool) -> Nrf52Device {

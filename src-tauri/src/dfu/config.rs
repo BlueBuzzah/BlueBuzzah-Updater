@@ -159,6 +159,12 @@ pub const SERIAL_FLUSH_TIMEOUT_MS: u64 = 1000;
 /// once it reads serial commands, in either role and when unconfigured.
 pub const SERIAL_READY_TIMEOUT_MS: u64 = 20_000;
 
+/// How long the role step waits for any byte back from a device whose boot
+/// drain read nothing at all. A running device answers `GET_ROLE` well inside
+/// a second; one that stays silent has stopped responding over USB, and the
+/// full `SERIAL_READY_TIMEOUT_MS` wait and the retries can't change that.
+pub const SILENT_PORT_PROBE_MS: u64 = 3000;
+
 /// Overall bound on the post-flash role step, retries included. Each attempt can
 /// spend the worst-case port open (retries and backoff), the boot drain cap, the
 /// readiness wait, the flush and the ack wait, and the last also waits for the
